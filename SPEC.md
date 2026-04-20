@@ -1,11 +1,11 @@
-# HybridQuant — Architecture Spec
+# HybridQuant — Architecture Spec v2
 
 ## Overview
 
 HybridQuant combines two complementary KV cache compression techniques:
 
 1. **PlanarQuant** (from RotorQuant) — block-diagonal Givens rotation + Lloyd-Max scalar quantization. Handles the *hardware layer*: fast prefill, 10x compression, minimal PPL degradation.
-2. **Semantic Activation Index** (our contribution) — structural pattern detection on rotated/quantized activations. Handles the *semantic layer*: which patterns fired, cross-session recall, concept relationships.
+2. **Semantic Activation Index v2** (our contribution) — Multi-Scale Hash with k-WTA + Product Quantization + EMA codebook + temporal smoothing. Handles the *semantic layer*: which patterns fired, cross-session recall, concept relationships.
 
 ## Architecture
 
@@ -21,17 +21,31 @@ Input KV Cache (d=128 per head, f16)
 └───────────────────────┘
         │
         ▼ (quantized + rotated KV blocks)
-┌───────────────────────┐
-│  Semantic Index Layer  │  ← Our addition
-│  (semantic/slow)      │    - Structural pattern detection
-│                        │    - Concept activation mapping
-│   Memory: compressed   │    - Cross-session recall via GLM
-│   codes                │    - 42n seed lattice (consistency)
-└───────────────────────┘
+┌─────────────────────────────────────────┐
+│  Semantic Index v2 (Multi-Scale Hash)    │
+│  (semantic/slow)                        │
+│                                         │
+│  1. Temporal smoothing (4-token window) │
+│  2. EMA adaptive codebook (coarse codes) │
+│  3. Product Quantization (4×32d sub)    │
+│  4. k-WTA sparsity (k=3, sparse hash)   │
+│  5. Two-stage recall (exact→cosine)      │
+└─────────────────────────────────────────┘
         │
         ▼
-Compressed Memory + Semantic Codes → GLM compressed representation
+GLM compressed codes + semantic recall tags → Theorex Postgres
 ```
+
+## Key Improvements over v1
+
+| Component | v1 (old) | v2 (new) | Why |
+|-----------|----------|----------|-----|
+| Code assignment | argmax(random_proj) | EMA codebook + PQ | Learned centroids track actual activation manifold |
+| Fingerprint | flat 256-d random projection | PQ 4×64d sub-vectors | Fine-grained partial matching |
+| Sparsity | 1-hot (argmax) | k-hot (k=3) | Brittle → robust overlap |
+| Recall | 1-stage (exact only) | 2-stage (exact → cosine rerank) | Exact match too strict; cosine recovers near-misses |
+| Temporal | none | 4-token sliding window | Single tokens are noisy; chunks are stable |
+| Lattice | static 42n seed | EMA adaptive centroids | Static wastes capacity; EMA follows the manifold |
 
 ## PlanarQuant (Hardware Layer)
 
@@ -48,31 +62,45 @@ Compressed Memory + Semantic Codes → GLM compressed representation
 - **Deferred:** V-cache stays f16 during prefill, quantized post
 
 ### Performance Targets
-| Metric | TurboQuant | PlanarQuant | HybridQuant Target |
-|--------|-----------|-------------|-------------------|
+| Metric | TurboQuant | PlanarQuant | HybridQuant v2 |
+|--------|-----------|-------------|----------------|
 | Compression | 10.3x | 10.3x | 10x+ |
 | Prefill tok/s | 722 | 3,822 | 3,500+ |
 | Decode tok/s | 93 | 119 | 115+ |
 | PPL (wikitext-2) | 7.07 | 6.91 | ≤ 7.0 |
 
-## Semantic Index (Semantic Layer)
+## Semantic Index v2 (Semantic Layer)
 
-### Activation Pattern Detection
-After PlanarQuant rotation + quantization, we analyze the **structural relationships** between activation blocks:
+### Tier 1 — Coarse Code (O(1) lookup)
+- **EMA Adaptive Codebook:** 256 centroids that drift toward densest activation regions
+- **Assignment:** cosine similarity to nearest centroid
+- **Update:** EMA after each batch (decay=0.99)
 
-1. **Concept anchoring** — which semantic concepts are active in the current window
-2. **Pattern mapping** — which rotation indices correspond to high-level reasoning steps
-3. **Recall tags** — concepts that should persist across sessions
+### Tier 2 — Fine Ranking (PQ + k-WTA)
+- **Product Quantization:** 128d → 4×32d sub-vectors, each projected to 64-d subspace
+- **k-WTA:** top-3 activations kept, rest zeroed — creates sparse overlapping hashes
+- **Recall:** k-WTA IoU + cosine similarity on sparse hashes
 
-### Memory Integration
-- Compressed semantic codes stored in Theorex Postgres (m1)
-- GLM-4.7 (Sa'kan) receives: rotation indices + quantization centroids + semantic codes
-- Recall: query semantic index → retrieve similar past patterns → inject as context
+### Two-Stage Recall Pipeline
+```
+Query tag
+    │
+    ▼
+Tier 1: Exact coarse code match → candidate set
+    │
+    ▼
+Tier 2: Cosine similarity on k-hot fingerprints
+        + PQ sub-code match rate
+        + k-WTA IoU
+    │
+    ▼
+Ranked top-k results
+```
 
-### 42n Seed Lattice
-- Consistent mapping: same activation pattern → same semantic code (deterministic)
-- Prevents "hallucinated recall" — if pattern doesn't match lattice, don't recall
-- Enables fast approximate nearest-neighbor on compressed semantic space
+### Temporal Smoothing
+- Sliding window EMA (window=4 tokens) before fingerprinting
+- Reduces single-token noise
+- Chunks represent stable concepts, not partial syntax
 
 ## Blend Strategy
 
@@ -82,43 +110,48 @@ After PlanarQuant rotation + quantization, we analyze the **structural relations
 |----------|-----------|
 | Prompt processing (prefill) | PlanarQuant only (semantic index deferred) |
 | Short context (< 512 tokens) | PlanarQuant only (no semantic gain yet) |
-| Long context (> 512 tokens) | Hybrid: PlanarQuant + Semantic Index |
-| Cross-session recall | Semantic Index only |
+| Long context (> 512 tokens) | Hybrid v2: PlanarQuant + SemanticIndexV2 |
+| Cross-session recall | SemanticIndexV2 only |
 | Real-time inference | PlanarQuant only |
-
-### Why This Blend Works
-- PlanarQuant handles what it's good at: raw compression speed
-- Semantic Index handles what it can only do: meaning
-- No interference: they operate on different representations
-- The bottleneck is prefill; semantic indexing is post-process
 
 ## File Structure
 
 ```
 hybridquant/
-├── SPEC.md
+├── SPEC.md (this file)
 ├── README.md
 ├── requirements.txt
-├── turboquant/              # Python reference implementation
+├── turboquant/
 │   ├── __init__.py
 │   ├── planarquant.py       # PlanarQuant (2D Givens) — our optimized version
-│   ├── semantic_index.py    # Our addition: semantic activation indexing
-│   ├── hybrid.py            # Blend: PlanarQuant + Semantic Index
+│   ├── semantic_index.py     # v1 — legacy
+│   ├── semantic_index_v2.py  # v2 — recommended (k-WTA + PQ + EMA + temporal)
+│   ├── hybrid.py             # Blend: PlanarQuant + SemanticIndex
 │   └── utils.py
-├── cpp/                    # llama.cpp integration (future)
-│   └── ...
 └── tests/
     ├── test_planarquant.py
     └── test_semantic_index.py
 ```
 
-## Research Questions
+## Research Questions (resolved)
 
-- [ ] Does semantic indexing on quantized activations degrade quality vs full precision?
-- [ ] What's the optimal threshold for "long enough context" to trigger semantic index?
-- [ ] Does 42n seed lattice improve recall precision vs naive semantic indexing?
-- [ ] Can we train a lightweight adapter to predict which activation blocks are worth semantic indexing?
+- [x] Is argmax fingerprinting right? **No** — replaced with k-WTA (k=3)
+- [x] Is flat random projection right? **No** — replaced with PQ (4×32d)
+- [x] Is static 42n seed right? **No** — replaced with EMA adaptive codebook
+- [x] Is 1-stage recall right? **No** — replaced with 2-stage (exact → cosine)
+- [x] Is rotated vs raw correct? **Rotated** — confirmed correct
+- [x] How to improve recall hit rate? **k-WTA overlap + two-stage cosine rerank**
+
+## Research Questions (remaining)
+
+- [ ] End-to-end benchmark vs TurboQuant (PPL on wikitext-2)
+- [ ] llama.cpp integration for actual deployment
+- [ ] GLM recall tag storage in Theorex Postgres
+- [ ] Optimal k for k-WTA (currently k=3, needs empirical validation)
+- [ ] Optimal EMA decay (currently 0.99, needs tuning)
 
 ## Authors
 
 Ph3x Fleet — HADES (m4), LORD-ZYTHOZ
+Nova (strategy review)
+qwen-sage (architectural analysis)
